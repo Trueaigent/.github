@@ -1,0 +1,36 @@
+# Example: EcoEdge deploy.yml (goes in .github/workflows/deploy.yml)
+# This is all you need per project — everything else is in the shared workflow.
+
+name: Deploy EcoEdge
+
+on:
+  push:
+    branches:
+      - develop
+      - 'release/**'
+      - 'hotfix/**'
+    paths:
+      - 'packages/tool-api/**'
+      - 'packages/dashboard-ui/**'
+      - 'libs/**'
+      - '.github/workflows/deploy.yml'
+      - 'package.json'
+
+jobs:
+  deploy:
+    uses: Trueaigent/.github/.github/workflows/deploy-lambda-dashboard.yml@main
+    with:
+      project_name: ecoedge
+      dev_account_id: '678412440892'
+      prod_account_id: '536573256843'
+      aws_region: af-south-1
+      node_version: '22'
+      lambda_function_suffix: tool-api
+      dashboard_package_path: packages/dashboard-ui
+      api_package_path: packages/tool-api
+      dev_cloudfront_distribution_id: EXWINY47MQUHN
+      prod_cloudfront_distribution_id: E3EF2SAO4UXEPB
+      dev_api_url: 'https://bc671u1ma7.execute-api.af-south-1.amazonaws.com/dev'
+      prod_api_url: 'https://h8g1wa73p5.execute-api.af-south-1.amazonaws.com/prod'
+    secrets:
+      API_KEY: ${{ secrets.ECOEDGE_API_KEY }}

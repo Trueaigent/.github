@@ -1,0 +1,31 @@
+# Example: Nutrihumus deploy.yml
+# Same shared workflow, different project config.
+
+name: Deploy Nutrihumus
+
+on:
+  push:
+    branches:
+      - develop
+      - 'release/**'
+      - 'hotfix/**'
+    paths:
+      - 'packages/tool-api/**'
+      - 'packages/dashboard-ui/**'
+      - 'libs/**'
+      - '.github/workflows/deploy.yml'
+      - 'package.json'
+
+jobs:
+  deploy:
+    uses: Trueaigent/.github/.github/workflows/deploy-lambda-dashboard.yml@main
+    with:
+      project_name: nutrihumus
+      dev_account_id: '678412440892'
+      prod_account_id: '536573256843'
+      aws_region: af-south-1
+      node_version: '22'
+      dev_api_url: 'https://xxxxxxx.execute-api.af-south-1.amazonaws.com/dev'
+      prod_api_url: 'https://yyyyyyy.execute-api.af-south-1.amazonaws.com/prod'
+    secrets:
+      API_KEY: ${{ secrets.NUTRIHUMUS_API_KEY }}

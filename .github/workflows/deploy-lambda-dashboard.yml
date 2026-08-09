@@ -1,0 +1,233 @@
+# Reusable Deploy Workflow — Lambda + Dashboard (S3/CloudFront)
+# Used by all TrueAigent monorepo projects that follow the pattern:
+#   - Lambda API backend (tool-api)
+#   - Static dashboard frontend (S3 + CloudFront)
+#
+# Caller passes project-specific config as inputs.
+# Secrets are inherited from the calling repo.
+
+name: Deploy Application (Reusable)
+
+on:
+  workflow_call:
+    inputs:
+      project_name:
+        description: 'Project name prefix (e.g. ecoedge, nutrihumus, khao-hom)'
+        required: true
+        type: string
+      dev_account_id:
+        description: 'AWS dev account ID'
+        required: true
+        type: string
+      prod_account_id:
+        description: 'AWS prod account ID'
+        required: true
+        type: string
+      aws_region:
+        description: 'AWS region'
+        required: true
+        type: string
+        default: 'af-south-1'
+      node_version:
+        description: 'Node.js version'
+        required: false
+        type: string
+        default: '22'
+      lambda_function_suffix:
+        description: 'Lambda function name suffix (e.g. tool-api)'
+        required: false
+        type: string
+        default: 'tool-api'
+      dashboard_package_path:
+        description: 'Path to dashboard package (e.g. packages/dashboard-ui)'
+        required: false
+        type: string
+        default: 'packages/dashboard-ui'
+      api_package_path:
+        description: 'Path to API package (e.g. packages/tool-api)'
+        required: false
+        type: string
+        default: 'packages/tool-api'
+      dev_cloudfront_distribution_id:
+        description: 'CloudFront distribution ID for dev'
+        required: false
+        type: string
+        default: ''
+      prod_cloudfront_distribution_id:
+        description: 'CloudFront distribution ID for prod'
+        required: false
+        type: string
+        default: ''
+      dev_api_url:
+        description: 'Dev API base URL for dashboard build'
+        required: false
+        type: string
+        default: ''
+      prod_api_url:
+        description: 'Prod API base URL for dashboard build'
+        required: false
+        type: string
+        default: ''
+    secrets:
+      API_KEY:
+        description: 'API key for the project'
+        required: false
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  # ─── Resolve Environment ───────────────────────────────────────────
+  resolve-env:
+    name: Resolve environment
+    runs-on: ubuntu-latest
+    outputs:
+      environment: ${{ steps.set.outputs.environment }}
+      aws_account_id: ${{ steps.set.outputs.aws_account_id }}
+      app_role_arn: ${{ steps.set.outputs.app_role_arn }}
+    steps:
+      - id: set
+        run: |
+          REF="${{ github.ref_name }}"
+          if [[ "$REF" == release/* ]] || [[ "$REF" == hotfix/* ]]; then
+            echo "environment=prod" >> $GITHUB_OUTPUT
+            echo "aws_account_id=${{ inputs.prod_account_id }}" >> $GITHUB_OUTPUT
+            echo "app_role_arn=arn:aws:iam::${{ inputs.prod_account_id }}:role/github-actions-app-deploy" >> $GITHUB_OUTPUT
+          else
+            echo "environment=dev" >> $GITHUB_OUTPUT
+            echo "aws_account_id=${{ inputs.dev_account_id }}" >> $GITHUB_OUTPUT
+            echo "app_role_arn=arn:aws:iam::${{ inputs.dev_account_id }}:role/github-actions-app-deploy" >> $GITHUB_OUTPUT
+          fi
+
+  # ─── Build & Test ──────────────────────────────────────────────────
+  build:
+    name: Build & test
+    needs: resolve-env
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ inputs.node_version }}
+
+      - name: Install dependencies
+        run: npm install --no-package-lock
+
+      - name: Type check
+        run: npm run typecheck
+
+      - name: Run tests
+        run: |
+          set +e
+          npm test 2>&1 | tee /tmp/test-output.txt
+          if grep -q "FAIL" /tmp/test-output.txt; then
+            echo "Tests failed"
+            exit 1
+          fi
+          echo "All tests passed"
+
+      - name: Build API
+        run: |
+          cd ${{ inputs.api_package_path }}
+          npx tsup
+          mkdir -p dist/templates dist/flows
+          cp src/templates/*.pdf dist/templates/ 2>/dev/null || true
+          cp src/templates/*.png dist/templates/ 2>/dev/null || true
+          cp src/flows/*.pem dist/flows/ 2>/dev/null || true
+          cp src/flows/*.json dist/flows/ 2>/dev/null || true
+
+      - name: Build dashboard
+        run: cd ${{ inputs.dashboard_package_path }} && npm run build
+        env:
+          VITE_API_BASE_URL: ${{ needs.resolve-env.outputs.environment == 'prod' && inputs.prod_api_url || inputs.dev_api_url }}
+          VITE_API_KEY: ${{ secrets.API_KEY }}
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v5
+        with:
+          name: build-${{ github.sha }}
+          path: |
+            ${{ inputs.api_package_path }}/dist/
+            ${{ inputs.api_package_path }}/package.json
+            ${{ inputs.dashboard_package_path }}/dist/
+          retention-days: 1
+
+  # ─── Deploy Lambda ─────────────────────────────────────────────────
+  deploy-api:
+    name: Deploy API (${{ needs.resolve-env.outputs.environment }})
+    needs: [resolve-env, build]
+    runs-on: ubuntu-latest
+    environment: ${{ needs.resolve-env.outputs.environment }}
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: build-${{ github.sha }}
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ needs.resolve-env.outputs.app_role_arn }}
+          aws-region: ${{ inputs.aws_region }}
+
+      - name: Deploy Lambda
+        run: |
+          # Artifact strips common ancestor — find the api dist
+          API_DIR=$(basename ${{ inputs.api_package_path }})
+          cd ${API_DIR}
+          zip -r deployment.zip dist/ package.json -x "*.DS_Store" > /dev/null
+          aws lambda update-function-code \
+            --function-name ${{ inputs.project_name }}-${{ needs.resolve-env.outputs.environment }}-${{ inputs.lambda_function_suffix }} \
+            --zip-file fileb://deployment.zip \
+            --region ${{ inputs.aws_region }} \
+            --output json > /dev/null
+          aws lambda wait function-updated \
+            --function-name ${{ inputs.project_name }}-${{ needs.resolve-env.outputs.environment }}-${{ inputs.lambda_function_suffix }} \
+            --region ${{ inputs.aws_region }}
+          echo "Lambda deployed"
+
+  # ─── Deploy Dashboard ──────────────────────────────────────────────
+  deploy-dashboard:
+    name: Deploy dashboard (${{ needs.resolve-env.outputs.environment }})
+    needs: [resolve-env, build]
+    runs-on: ubuntu-latest
+    environment: ${{ needs.resolve-env.outputs.environment }}
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: build-${{ github.sha }}
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ needs.resolve-env.outputs.app_role_arn }}
+          aws-region: ${{ inputs.aws_region }}
+
+      - name: Sync to S3
+        run: |
+          DASHBOARD_DIR=$(basename ${{ inputs.dashboard_package_path }})
+          BUCKET="${{ inputs.project_name }}-${{ needs.resolve-env.outputs.environment }}-dashboard-${{ needs.resolve-env.outputs.aws_account_id }}"
+          aws s3 sync ${DASHBOARD_DIR}/dist/ s3://${BUCKET}/ \
+            --delete \
+            --cache-control "public,max-age=31536000,immutable" \
+            --exclude "index.html"
+          aws s3 cp ${DASHBOARD_DIR}/dist/index.html s3://${BUCKET}/index.html \
+            --cache-control "no-cache,no-store,must-revalidate"
+
+      - name: Invalidate CloudFront
+        continue-on-error: true
+        run: |
+          ENV="${{ needs.resolve-env.outputs.environment }}"
+          if [[ "$ENV" == "prod" ]]; then
+            DIST_ID="${{ inputs.prod_cloudfront_distribution_id }}"
+          else
+            DIST_ID="${{ inputs.dev_cloudfront_distribution_id }}"
+          fi
+          if [[ -z "$DIST_ID" ]]; then
+            echo "No CloudFront distribution ID configured — skipping"
+            exit 0
+          fi
+          aws cloudfront create-invalidation \
+            --distribution-id "$DIST_ID" \
+            --paths "/*" \
+            --region us-east-1 \
+            --output json
+          echo "Invalidation created for $DIST_ID"
